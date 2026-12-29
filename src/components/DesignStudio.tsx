@@ -1,13 +1,16 @@
-import { useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
+  Camera,
   Check,
   ImagePlus,
   Loader2,
+  RefreshCw,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { ASSETS, DESIGN_STYLES, ROOM_TYPES, createSampleDemoProject } from '../data/catalog';
 import { buildDefaultBudgetItems, formatINR } from '../lib/budget';
@@ -57,7 +60,134 @@ export function DesignStudio({
   const [progressLabel, setProgressLabel] = useState('');
   const [genError, setGenError] = useState<string | null>(null);
   const [missingKeyError, setMissingKeyError] = useState(false);
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [cameraReady, setCameraReady] = useState(false);
+  const [cameraFacing, setCameraFacing] = useState<'environment' | 'user'>('environment');
+  const [cameraFallbackAvailable, setCameraFallbackAvailable] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const nativeCameraInputRef = useRef<HTMLInputElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+
+  const stopCameraStream = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCameraReady(false);
+  }, []);
+
+  const closeCamera = useCallback(() => {
+    stopCameraStream();
+    setCameraOpen(false);
+  }, [stopCameraStream]);
+
+  const startCamera = useCallback(
+    async (facing: 'environment' | 'user') => {
+      setFileError(null);
+      setCameraFallbackAvailable(false);
+      stopCameraStream();
+
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+        setCameraOpen(false);
+        setCameraFallbackAvailable(true);
+        setFileError(
+          'Live camera preview is not supported in this browser. Use "Open Device Camera" below to capture a photo.',
+        );
+        return;
+      }
+
+      setCameraOpen(true);
+      setCameraFacing(facing);
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: facing },
+            width: { ideal: 1600 },
+            height: { ideal: 1200 },
+          },
+          audio: false,
+        });
+        streamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play().catch(() => {});
+        }
+        setCameraReady(true);
+      } catch (err: unknown) {
+        stopCameraStream();
+        setCameraOpen(false);
+        setCameraFallbackAvailable(true);
+        const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+          setFileError(
+            'Camera permission was denied. Allow camera access in your browser settings, or use "Open Device Camera" below.',
+          );
+        } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+          setFileError(
+            'No camera was detected on this device. You can upload a photo or use "Open Device Camera" on a mobile device.',
+          );
+        } else {
+          setFileError(
+            'Unable to start live camera preview right now. Try "Open Device Camera" below or upload a photo.',
+          );
+        }
+      }
+    },
+    [stopCameraStream],
+  );
+
+  const capturePhotoFromCamera = () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      setFileError('Camera feed is still initializing. Please wait a moment and try again.');
+      return;
+    }
+
+    const maxWidth = 1600;
+    const scale = video.videoWidth > maxWidth ? maxWidth / video.videoWidth : 1;
+    const width = Math.round(video.videoWidth * scale);
+    const height = Math.round(video.videoHeight * scale);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      setFileError('Unable to capture photo from camera feed.');
+      return;
+    }
+
+    ctx.drawImage(video, 0, 0, width, height);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    setFileError(null);
+    setCameraFallbackAvailable(false);
+    setForm((prev) => ({ ...prev, originalImage: dataUrl }));
+    closeCamera();
+  };
+
+  useEffect(() => {
+    if (cameraOpen && streamRef.current && videoRef.current && videoRef.current.srcObject !== streamRef.current) {
+      videoRef.current.srcObject = streamRef.current;
+      videoRef.current.play().catch(() => {});
+    }
+  }, [cameraOpen]);
+
+  useEffect(() => {
+    if (step !== 1 && cameraOpen) {
+      closeCamera();
+    }
+  }, [step, cameraOpen, closeCamera]);
+
+  useEffect(() => {
+    return () => {
+      stopCameraStream();
+    };
+  }, [stopCameraStream]);
 
   const readFile = (file: File) => {
     setFileError(null);
@@ -142,6 +272,35 @@ export function DesignStudio({
     }
   };
 
+  const prepareImageForAnalysis = async (src: string): Promise<string> => {
+    const dataUrl = await ensureDataUrl(src);
+    if (!dataUrl || dataUrl.length < 280_000) return dataUrl;
+
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Image decode failed'));
+        el.src = dataUrl;
+      });
+      const maxDim = 1024;
+      const scale = Math.max(img.naturalWidth, img.naturalHeight) > maxDim
+        ? maxDim / Math.max(img.naturalWidth, img.naturalHeight)
+        : 1;
+      const width = Math.max(1, Math.round(img.naturalWidth * scale));
+      const height = Math.max(1, Math.round(img.naturalHeight * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return dataUrl;
+      ctx.drawImage(img, 0, 0, width, height);
+      return canvas.toDataURL('image/jpeg', 0.78);
+    } catch {
+      return dataUrl;
+    }
+  };
+
   const runLiveAiGeneration = async () => {
     if (!validateCurrentStep(2) || !validateCurrentStep(4)) return;
     setGenError(null);
@@ -150,14 +309,14 @@ export function DesignStudio({
     setProgressLabel('Analysing room geometry, natural light, and proportions...');
 
     const stepTimer = window.setTimeout(() => {
-      setProgressLabel('Drafting personalized concept, palette, and INR cost plan...');
-    }, 3500);
+      setProgressLabel('Drafting concept, palette, and INR budget plan...');
+    }, 1800);
     const imgTimer = window.setTimeout(() => {
-      setProgressLabel('Generating redesigned interior visualization...');
-    }, 8500);
+      setProgressLabel('Finalizing your redesigned interior visualization...');
+    }, 3200);
 
     try {
-      const imagePayload = await ensureDataUrl(form.originalImage);
+      const imagePayload = await prepareImageForAnalysis(form.originalImage);
       const res = await optionalAuthFetch('/api/design/generate', {
         method: 'POST',
         body: JSON.stringify({
@@ -325,12 +484,62 @@ export function DesignStudio({
               Upload a room photograph
             </h2>
             <p className="text-sm text-[#4B4F48]">
-              JPG, PNG, or WEBP up to 8 MB. Eye-level shots capturing windows and walls produce the
+              JPG, PNG, or WEBP up to 20 MB. Eye-level shots capturing windows and walls produce the
               most accurate redesign geometry.
             </p>
           </div>
 
-          {!form.originalImage ? (
+          {cameraOpen ? (
+            <div className="border border-[#DDD3C4] bg-[#F0ECE3] p-4 md:p-6">
+              <div className="relative aspect-[4/3] max-h-[480px] w-full overflow-hidden bg-[#20221F] mb-4">
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  className="w-full h-full object-cover"
+                />
+                {!cameraReady && (
+                  <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#20221F] text-[#F7F5F0]">
+                    <Loader2 className="w-6 h-6 animate-spin text-[#DDD3C4] mb-3" aria-hidden="true" />
+                    <p className="text-sm">Starting camera...</p>
+                  </div>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <span className="text-xs text-[#4B4F48]">
+                  Hold your camera steady at eye level showing walls and natural light.
+                </span>
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => startCamera(cameraFacing === 'environment' ? 'user' : 'environment')}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 border border-[#20221F] text-xs font-medium text-[#20221F] hover:bg-[#EAE4D9] transition-colors cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                    Switch Camera
+                  </button>
+                  <button
+                    type="button"
+                    onClick={capturePhotoFromCamera}
+                    disabled={!cameraReady}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#20221F] text-[#F7F5F0] text-xs font-medium hover:bg-[#747D64] transition-colors disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <Camera className="w-4 h-4" aria-hidden="true" />
+                    Capture Photo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={closeCamera}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-[#4B4F48] hover:text-[#20221F] transition-colors cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" aria-hidden="true" />
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : !form.originalImage ? (
             <div
               onDragOver={(e) => {
                 e.preventDefault();
@@ -347,7 +556,7 @@ export function DesignStudio({
                 Drag & drop your room image here
               </p>
               <p className="text-sm text-[#4B4F48] mb-6">
-                Or choose a photograph from your device
+                Choose a photograph from your device or take a photo directly with your camera
               </p>
               <div className="flex flex-wrap items-center justify-center gap-4">
                 <button
@@ -360,8 +569,16 @@ export function DesignStudio({
                 </button>
                 <button
                   type="button"
+                  onClick={() => startCamera('environment')}
+                  className="inline-flex items-center gap-2 px-6 py-3 border border-[#20221F] text-[#20221F] text-sm font-medium hover:bg-[#EAE4D9] transition-colors cursor-pointer"
+                >
+                  <Camera className="w-4 h-4" aria-hidden="true" />
+                  Take Photo
+                </button>
+                <button
+                  type="button"
                   onClick={useSampleRoomPhoto}
-                  className="px-6 py-3 border border-[#20221F] text-[#20221F] text-sm font-medium hover:bg-[#EAE4D9] transition-colors cursor-pointer"
+                  className="px-6 py-3 border border-[#DDD3C4] text-[#4B4F48] text-sm font-medium hover:border-[#20221F] hover:text-[#20221F] transition-colors cursor-pointer"
                 >
                   Use Sample Room Photo
                 </button>
@@ -391,7 +608,15 @@ export function DesignStudio({
                 <span className="text-xs text-[#4B4F48]">
                   Room image ready for analysis and transformation
                 </span>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => startCamera('environment')}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 border border-[#20221F] text-xs font-medium text-[#20221F] hover:bg-[#EAE4D9] cursor-pointer"
+                  >
+                    <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+                    Retake Photo
+                  </button>
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
@@ -423,11 +648,40 @@ export function DesignStudio({
             </div>
           )}
 
+          {/* Native camera fallback input for mobile devices or browsers blocking live preview */}
+          <input
+            ref={nativeCameraInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            className="sr-only"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) {
+                setCameraFallbackAvailable(false);
+                readFile(file);
+              }
+              e.target.value = '';
+            }}
+          />
+
           {fileError && (
-            <p role="alert" className="text-sm text-[#7A2E27] flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
-              {fileError}
-            </p>
+            <div role="alert" className="flex flex-wrap items-center justify-between gap-3 p-4 border border-[#91342D]/30 bg-[#91342D]/5 text-sm text-[#7A2E27]">
+              <span className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                {fileError}
+              </span>
+              {cameraFallbackAvailable && (
+                <button
+                  type="button"
+                  onClick={() => nativeCameraInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#20221F] text-[#F7F5F0] text-xs font-medium hover:bg-[#747D64] transition-colors cursor-pointer"
+                >
+                  <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+                  Open Device Camera
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}

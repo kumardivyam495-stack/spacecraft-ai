@@ -8,11 +8,11 @@ import {
   validateProjectName,
 } from './validation';
 
-test('validateImageFile accepts jpg/png/webp up to 8MB and rejects invalid types or oversize', () => {
+test('validateImageFile accepts jpg/png/webp up to 20MB and rejects invalid types or oversize', () => {
   assert.equal(validateImageFile({ type: 'image/jpeg', size: 1024 * 1024 }).valid, true);
-  assert.equal(validateImageFile({ type: 'image/webp', size: 2 * 1024 * 1024 }).valid, true);
+  assert.equal(validateImageFile({ type: 'image/webp', size: 20 * 1024 * 1024 }).valid, true);
   assert.equal(validateImageFile({ type: 'application/pdf', size: 5000 }).valid, false);
-  assert.equal(validateImageFile({ type: 'image/png', size: 9 * 1024 * 1024 }).valid, false);
+  assert.equal(validateImageFile({ type: 'image/png', size: 21 * 1024 * 1024 }).valid, false);
   assert.equal(validateImageFile({ type: 'image/png', size: 0 }).valid, false);
 });
 

@@ -1,5 +1,5 @@
 export const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
-export const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB
+export const MAX_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MB
 
 export function validateImageFile(file: { type: string; size: number }): {
   valid: boolean;
@@ -20,7 +20,7 @@ export function validateImageFile(file: { type: string; size: number }): {
   if (file.size > MAX_IMAGE_BYTES) {
     return {
       valid: false,
-      error: 'Image size must be 8 MB or smaller.',
+      error: 'Image size must be 20 MB or smaller.',
     };
   }
   return { valid: true };
