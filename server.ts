@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { createHash } from 'crypto';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -61,6 +62,153 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
+// Tracks when the current GEMINI_API_KEY is confirmed to have 0 free-tier quota
+// on gemini-3.1-flash-lite-image so we avoid spamming doomed 429 requests.
+let geminiImageQuotaCooldown: { keyHash: string; until: number } | null = null;
+
+function getGeminiKeyHash(): string {
+  const apiKey = process.env.GEMINI_API_KEY?.trim() ?? '';
+  return createHash('sha256').update(apiKey).digest('hex').slice(0, 16);
+}
+
+function isGeminiImageOnCooldown(): boolean {
+  if (!geminiImageQuotaCooldown) return false;
+  if (Date.now() >= geminiImageQuotaCooldown.until) {
+    geminiImageQuotaCooldown = null;
+    return false;
+  }
+  return geminiImageQuotaCooldown.keyHash === getGeminiKeyHash();
+}
+
+function getCloudflareConfig(): { accountId: string; apiToken: string } | null {
+  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim() ?? '';
+  const apiToken = process.env.CLOUDFLARE_API_TOKEN?.trim() ?? '';
+  if (
+    !accountId ||
+    !apiToken ||
+    accountId === 'MY_CLOUDFLARE_ACCOUNT_ID' ||
+    apiToken === 'MY_CLOUDFLARE_API_TOKEN' ||
+    !/^[a-f0-9]{16,64}$/i.test(accountId) ||
+    apiToken.length < 16
+  ) {
+    return null;
+  }
+  return { accountId, apiToken };
+}
+
+function detectImageMime(base64Data: string): string {
+  if (base64Data.startsWith('iVBOR')) return 'image/png';
+  if (base64Data.startsWith('UklGR')) return 'image/webp';
+  return 'image/jpeg';
+}
+
+async function generateImageWithCloudflare(prompt: string): Promise<string> {
+  const cfg = getCloudflareConfig();
+  if (!cfg) {
+    throw new Error('Cloudflare Workers AI is not configured.');
+  }
+
+  const endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfg.accountId)}/ai/run/@cf/black-forest-labs/flux-1-schnell`;
+  const trimmedPrompt = prompt.trim().slice(0, 2000);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 30_000);
+
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.apiToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        prompt: trimmedPrompt,
+        steps: 4,
+      }),
+      signal: controller.signal,
+    });
+
+    const data = (await response.json().catch(() => null)) as {
+      success?: boolean;
+      result?: { image?: string };
+      errors?: Array<{ message?: string }>;
+    } | null;
+
+    if (!response.ok || !data?.success || typeof data?.result?.image !== 'string' || !data.result.image) {
+      const apiErr = data?.errors?.map((e) => e.message).filter(Boolean).join('; ');
+      throw new Error(apiErr || `Cloudflare Workers AI HTTP ${response.status}`);
+    }
+
+    const base64Image = data.result.image.replace(/\s+/g, '');
+    const mimeType = detectImageMime(base64Image);
+    return `data:${mimeType};base64,${base64Image}`;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function generateImageWithPollinations(
+  prompt: string,
+): Promise<{ dataUrl?: string; retryAfterSeconds?: number; error?: string }> {
+  const cleanPrompt = prompt
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 420);
+  const encoded = encodeURIComponent(cleanPrompt);
+  const seed = Math.floor(10000 + Math.random() * 89999);
+  const endpoint = `https://image.pollinations.ai/prompt/${encoded}?width=768&height=576&nologo=true&seed=${seed}`;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 30_000);
+
+  try {
+    const response = await fetch(endpoint, {
+      method: 'GET',
+      headers: {
+        Accept: 'image/jpeg,image/png,image/webp,*/*;q=0.8',
+      },
+      signal: controller.signal,
+    });
+
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+
+    if (response.status === 402 || response.status === 429) {
+      const bodyText = await response.text().catch(() => '');
+      const retryMatch = /retry after\s+(\d+)\s*s/i.exec(bodyText);
+      const retryAfterSeconds = retryMatch ? Math.max(5, Number(retryMatch[1])) : 45;
+      return {
+        retryAfterSeconds,
+        error: `Free image generator is cooling down (limit: 1 image per 45 seconds). Please wait about ${retryAfterSeconds} seconds and click Regenerate.`,
+      };
+    }
+
+    if (!response.ok || !contentType.startsWith('image/')) {
+      return {
+        error: `Free concept image generator returned HTTP ${response.status}.`,
+      };
+    }
+
+    const arrayBuf = await response.arrayBuffer();
+    if (arrayBuf.byteLength < 4096 || arrayBuf.byteLength > 10_000_000) {
+      return {
+        error: 'Free concept image generator returned an invalid image payload.',
+      };
+    }
+
+    const base64Image = Buffer.from(arrayBuf).toString('base64');
+    const mimeType = contentType.includes('png')
+      ? 'image/png'
+      : contentType.includes('webp')
+        ? 'image/webp'
+        : detectImageMime(base64Image);
+
+    return { dataUrl: `data:${mimeType};base64,${base64Image}` };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { error: `Free concept image generator could not be reached (${msg}).` };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 function parseDataUrl(dataUrl: string): { mimeType: string; data: string } | null {
   const match = /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
   if (!match) return null;
@@ -79,6 +227,8 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     aiConfigured: Boolean(getGeminiClient()),
+    freeImageConfigured: Boolean(getCloudflareConfig()),
+    keylessImageFallback: true,
     dbConfigured: Boolean(process.env['SQL_HOST'] && process.env['SQL_DB_NAME']),
   });
 });
@@ -493,61 +643,141 @@ Make all costs realistic for the Indian interior design market in INR and ensure
 
     let redesignedImage = '';
     let imageGenerationWarning: string | undefined;
+    let imageModelUsed = '';
 
     if (generateImage) {
+      const paletteList = Array.isArray(concept.colorPalette)
+        ? concept.colorPalette
+            .slice(0, 4)
+            .map((p) => {
+              const entry = p as { name?: string };
+              return typeof entry?.name === 'string' ? entry.name : '';
+            })
+            .filter(Boolean)
+            .join(', ')
+        : '';
+
+      const keyFurniture = Array.isArray(concept.furniture)
+        ? concept.furniture
+            .slice(0, 4)
+            .map((f) => {
+              const entry = f as { name?: string };
+              return typeof entry?.name === 'string' ? entry.name : '';
+            })
+            .filter(Boolean)
+            .join(', ')
+        : '';
+
       const imagePrompt = `Photorealistic architectural interior redesign of this exact ${roomType} in ${style} style. ${
         parsedImg
           ? 'Preserve the exact room geometry, camera angle, walls, window placement, door openings, and perspective from the input photo.'
           : 'Wide-angle editorial architectural photography shot.'
-      } Incorporate: ${String(concept.conceptTitle || style)}, color tones ${preferredColors || 'warm ivory, muted olive, natural beige, warm wood'}, materials ${materialPreferences || 'plaster, natural timber, linen, stone'}. ${
+      } Incorporate: ${String(concept.conceptTitle || style)}, color tones ${preferredColors || paletteList || 'warm ivory, muted olive, natural beige, warm wood'}, materials ${materialPreferences || 'plaster, natural timber, linen, stone'}. ${
         keepExistingFurniture
           ? 'Keep major existing furniture pieces in position while elevating upholstery, textiles, lighting, wall finish, flooring, and styling.'
           : 'Update furniture with refined, well-proportioned pieces fitting the budget and room dimensions.'
       } Natural diffused daylight, warm ambient lighting, Architectural Digest quality, zero text, zero watermarks.`;
 
-      try {
-        const imgInput: Array<
-          | { type: 'image'; mime_type: string; data: string }
-          | { type: 'text'; text: string }
-        > = [];
-        if (parsedImg) {
-          imgInput.push({
-            type: 'image',
-            mime_type: parsedImg.mimeType,
-            data: parsedImg.data,
+      const cfPrompt = `Photorealistic wide-angle architectural interior photography of a ${style} ${roomType} in an Indian home. Concept: ${String(concept.conceptTitle || style)}. ${
+        parsedImg && typeof concept.roomAnalysis === 'string'
+          ? `Room context: ${concept.roomAnalysis.slice(0, 420)}. `
+          : ''
+      }Color palette: ${preferredColors || paletteList || 'warm ivory, muted olive, natural beige, warm oak'}. Materials: ${materialPreferences || 'matte plaster, natural wood, stone, linen'}.${
+        keyFurniture ? ` Key furniture: ${keyFurniture}.` : ''
+      } Soft natural daylight, warm layered architectural lighting, editorial luxury composition, sharp focus, realistic textures, no text, no watermarks.`;
+
+      const tryFreeImageFallbacks = async () => {
+        // Priority 2: Cloudflare Workers AI (high free-tier quota if configured)
+        if (getCloudflareConfig()) {
+          try {
+            redesignedImage = await generateImageWithCloudflare(cfPrompt);
+            imageModelUsed = 'cloudflare/flux-1-schnell';
+            if (parsedImg) {
+              imageGenerationWarning =
+                'Generated using the free concept renderer (FLUX.1-schnell) from your room analysis. It creates a new styled visualization rather than editing your exact photo geometry.';
+            }
+            return;
+          } catch (cfErr: unknown) {
+            const cfMsg = cfErr instanceof Error ? cfErr.message : String(cfErr);
+            console.warn('Cloudflare Workers AI image generation unavailable:', cfMsg);
+          }
+        }
+
+        // Priority 3: Zero-key Pollinations.ai free concept image generator
+        const pollRes = await generateImageWithPollinations(cfPrompt);
+        if (pollRes.dataUrl) {
+          redesignedImage = pollRes.dataUrl;
+          imageModelUsed = 'pollinations/free';
+          if (parsedImg) {
+            imageGenerationWarning =
+              'Generated using the free concept renderer based on your room analysis. It creates a new styled visualization rather than editing your exact uploaded photo geometry.';
+          }
+          return;
+        }
+
+        console.warn('Free concept image generator unavailable:', pollRes.error || 'unknown error');
+        imageGenerationWarning =
+          pollRes.error ||
+          'Your room analysis and design plan are ready, though the free image generator could not complete right now. Please try regenerating in a minute.';
+      };
+
+      if (isGeminiImageOnCooldown()) {
+        await tryFreeImageFallbacks();
+      } else {
+        try {
+          const imgInput: Array<
+            | { type: 'image'; mime_type: string; data: string }
+            | { type: 'text'; text: string }
+          > = [];
+          if (parsedImg) {
+            imgInput.push({
+              type: 'image',
+              mime_type: parsedImg.mimeType,
+              data: parsedImg.data,
+            });
+          }
+          imgInput.push({ type: 'text', text: imagePrompt });
+
+          const imgInteraction = await ai.interactions.create({
+            model: 'gemini-3.1-flash-lite-image',
+            input: imgInput,
+            response_format: {
+              type: 'image',
+              aspect_ratio: '4:3',
+            },
+            store: false,
           });
-        }
-        imgInput.push({ type: 'text', text: imagePrompt });
 
-        const imgInteraction = await ai.interactions.create({
-          model: 'gemini-3.1-flash-lite-image',
-          input: imgInput,
-          response_format: {
-            type: 'image',
-            aspect_ratio: '4:3',
-          },
-          store: false,
-        });
-
-        const imgOut = imgInteraction.output_image;
-        if (imgOut?.data) {
-          redesignedImage = `data:${imgOut.mime_type || 'image/png'};base64,${imgOut.data}`;
-        } else {
-          imageGenerationWarning =
-            'Design plan generated successfully, but no image was returned by the image model.';
-        }
-      } catch (imgErr: unknown) {
-        const errMsg = imgErr instanceof Error ? imgErr.message : String(imgErr);
-        console.error('Image generation failed:', errMsg);
-        if (/429|RESOURCE_EXHAUSTED|quota|billing|paid/i.test(errMsg)) {
-          imageGenerationWarning =
-            'Your room analysis and design plan are ready. Photorealistic image editing requires a paid API tier key in Settings > Secrets.';
-        } else {
-          imageGenerationWarning =
-            'Your room analysis and design plan are ready, though image transformation could not complete right now.';
+          const imgOut = imgInteraction.output_image;
+          if (imgOut?.data) {
+            redesignedImage = `data:${imgOut.mime_type || 'image/png'};base64,${imgOut.data}`;
+            imageModelUsed = 'gemini-3.1-flash-lite-image';
+          }
+        } catch (imgErr: unknown) {
+          const errMsg = imgErr instanceof Error ? imgErr.message : String(imgErr);
+          const isPaidOrQuotaErr = /429|RESOURCE_EXHAUSTED|quota|billing|paid|limit:\s*0/i.test(errMsg);
+          if (isPaidOrQuotaErr) {
+            if (/limit:\s*0|Free Tier|billing|paid/i.test(errMsg)) {
+              geminiImageQuotaCooldown = {
+                keyHash: getGeminiKeyHash(),
+                until: Date.now() + 30 * 60 * 1000,
+              };
+            }
+            console.warn('Gemini image generation skipped (free tier/quota):', errMsg);
+          } else {
+            console.error('Gemini image generation failed:', errMsg);
+          }
+          await tryFreeImageFallbacks();
         }
       }
+
+      // If Gemini succeeded without returning an image payload, try free fallbacks
+      if (!redesignedImage && !imageGenerationWarning) {
+        await tryFreeImageFallbacks();
+      }
     }
+
+    const fullModelUsed = imageModelUsed ? `gemini-helium + ${imageModelUsed}` : 'gemini-helium';
 
     if (req.user) {
       await recordAiGeneration({
@@ -555,7 +785,7 @@ Make all costs realistic for the Indian interior design market in INR and ensure
         email: req.user.email ?? '',
         roomType: String(roomType),
         style: String(style),
-        modelUsed: redesignedImage ? 'gemini-helium + gemini-3.1-flash-lite-image' : 'gemini-helium',
+        modelUsed: fullModelUsed,
         imageGenerated: Boolean(redesignedImage),
         promptSummary: `${style} ${roomType} · INR ${Number(targetBudgetInr).toLocaleString('en-IN')}`,
       });
@@ -566,7 +796,7 @@ Make all costs realistic for the Indian interior design market in INR and ensure
       concept,
       redesignedImage,
       imageGenerationWarning,
-      modelUsed: redesignedImage ? 'gemini-helium + gemini-3.1-flash-lite-image' : 'gemini-helium',
+      modelUsed: fullModelUsed,
     });
   } catch (error: unknown) {
     const errMsg = error instanceof Error ? error.message : String(error);
