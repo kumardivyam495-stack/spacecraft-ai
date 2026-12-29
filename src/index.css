@@ -1,0 +1,116 @@
+@import "tailwindcss";
+
+@theme {
+  --color-ivory: #f7f5f0;
+  --color-linen: #f0ece3;
+  --color-beige: #ddd3c4;
+  --color-sand: #eae4d9;
+  --color-charcoal: #20221f;
+  --color-graphite: #4b4f48;
+  --color-muted: #6e716a;
+  --color-olive: #747d64;
+  --color-olive-dark: #5b634e;
+  --font-serif: "Playfair Display", Georgia, "Times New Roman", serif;
+  --font-sans: "Manrope", system-ui, -apple-system, sans-serif;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: #f7f5f0;
+    color: #20221f;
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-editorial {
+    font-family: var(--font-serif);
+    font-feature-settings: "liga" 1, "kern" 1;
+    text-wrap: balance;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    font-family: inherit;
+  }
+}
+
+/* Editorial underline link transition */
+.sc-link {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding-bottom: 0.2rem;
+}
+
+.sc-link::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1px;
+  background-color: currentColor;
+  transform-origin: left;
+  transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.sc-link:hover::after {
+  transform: scaleX(0.92);
+}
+
+/* Minimal range slider styled to warm architectural palette */
+input[type="range"].sc-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: #d5cbb9;
+  height: 1.5px;
+  border-radius: 9999px;
+}
+
+input[type="range"].sc-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #20221f;
+  border: 2px solid #f7f5f0;
+  box-shadow: 0 0 0 1px rgba(32, 34, 31, 0.18);
+  cursor: pointer;
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].sc-range::-webkit-slider-thumb:hover {
+  transform: scale(1.18);
+}
+
+input[type="range"].sc-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #20221f;
+  border: 2px solid #f7f5f0;
+  box-shadow: 0 0 0 1px rgba(32, 34, 31, 0.18);
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

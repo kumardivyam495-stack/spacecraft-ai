@@ -1,0 +1,6 @@
+{
+  "name": "SpaceCraft AI",
+  "description": "Reimagine Your Space. An AI-powered interior design studio for personalized room analysis, photorealistic redesigns, INR budget planning, and downloadable architectural design reports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
